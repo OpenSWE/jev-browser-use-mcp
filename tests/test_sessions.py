@@ -27,7 +27,7 @@ def fresh_state(**over):
         "goal": "old goal",
         "page": {"url": "https://e.test", "title": "T", "text": "hello", "screenshot": "SECRET"},
         "decision": {"request": "SECRET"},
-        "history": [{"kind": "click", "label": "Go", "page_changed": True}],
+        "history": [{"kind": "click", "action": "Go", "page_changed": True}],
         "status": "done",
         "plan": ["old goal"],
         "plan_index": 1,
@@ -57,7 +57,7 @@ class FakeAgent:
         if self.raises:
             raise self.raises
         self.ticks -= 1
-        self.state["history"] = self.state["history"] + [{"kind": "click", "label": "x", "page_changed": True}]
+        self.state["history"] = self.state["history"] + [{"kind": "click", "action": "x", "page_changed": True}]
         if self.ticks <= 0:
             self.state["status"] = self.end
         return self.state
@@ -286,6 +286,36 @@ def test_blocked_stays_resumable_for_a_new_goal(runner, monkeypatch):
     assert body["resumable"] is True and runner.store.get(body["session_id"]) is not None
 
 
+def test_actions_name_the_control_that_was_clicked(runner):
+    body = runner.run_task("https://e.test", "a", None, 50)
+    assert [a["label"] for a in body["actions"]] == ["Go", "x"]
+
+
+class RecordingBrowser:
+    def __init__(self):
+        self.acted = []
+
+    def act(self, action, page, text=None):
+        self.acted.append(action["label"])
+
+
+@pytest.mark.parametrize("label", ["Log out @frank", "Log out", "Logout", "Sign out", "sign-off", "LOG OFF"])
+def test_log_out_is_refused_before_any_input(label):
+    browser = RecordingBrowser()
+    server.refuse_session_ending(browser)
+    with pytest.raises(server.SessionEndingRefused):
+        browser.act({"label": label}, {})
+    assert browser.acted == []
+
+
+@pytest.mark.parametrize("label", ["Log in", "Blog outline", "Account menu", "Sign up"])
+def test_other_controls_pass_through(label):
+    browser = RecordingBrowser()
+    server.refuse_session_ending(browser)
+    browser.act({"label": label}, {})
+    assert browser.acted == [label]
+
+
 class LoadingPage:
     """fresh() holds for `static` polls, then reports that the page changed."""
 
@@ -357,6 +387,15 @@ def outcome_for(runner, error, monkeypatch, daemon=True, **agent_kw):
         runner, "build_session", lambda url, goal: runner.store.add(FakeAgent(raises=error, **agent_kw), goal)
     )
     return runner.run_task("https://e.test", "a", None, 50)["outcome"]
+
+
+def test_refused_log_out_is_its_own_outcome_and_closes_the_session(runner, monkeypatch):
+    agent = FakeAgent(raises=server.SessionEndingRefused("refused to click 'Log out @frank'"))
+    monkeypatch.setattr(runner, "build_session", lambda url, goal: runner.store.add(agent, goal))
+    body = runner.run_task("https://e.test", "a", None, 50)
+    assert body["outcome"] == "refused_log_out"
+    assert body["resumable"] is False and len(runner.store) == 0
+    assert "nothing was clicked" in body["warning"]
 
 
 def test_dead_daemon_means_ambiguous(runner, monkeypatch):

@@ -249,3 +249,21 @@ model failures retryable (D6 still holds: nothing that may have acted is retried
 polls `fresh()` against the decided-on snapshot for up to 5s, with no model calls, and only if
 the page changes does it reset the status to ready, so the next tick re-observes and decides
 again. A static page that is genuinely blocked costs up to 5s of waiting and no extra calls.
+
+## D22 — Log-out and sign-out controls are never clicked, whatever the goal says
+
+Issue #1: on a read-only goal, `run_browser_task_as_me` clicked through X's account menu to
+`/logout` and stopped one click before ending the user's session. The result could not show
+what was clicked, because the envelope read `label` from each history entry and jev stores the
+control's label under `action`. Both are fixed.
+
+`refuse_session_ending()` wraps `Browser.act`, jev's single point of input, and raises before
+any input when the control's label matches log/sign out/off. The run ends as
+`refused_log_out`, not resumable. jev consumed the decision first, so no retry can click it.
+
+The issue suggested "unless the goal asks for it". Rejected: a goal is free text, and a
+cautious caller writing "do not log out" would match an opt-in as well as one asking to log
+out. Nobody has needed a browser agent to log out, so there is no opt-in. The guard reads the
+label only; jev's actions carry no `href`, so a link to `/logout` with an unrelated label (for
+example an icon named "Account") still passes. A URL check after the fact would come too late
+on a site with no confirmation step.

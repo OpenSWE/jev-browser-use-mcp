@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -51,6 +52,9 @@ MODEL_FAILURES = ("no action executed", "Model unavailable")
 # The only places the library itself admits it does not know whether a mutation landed.
 AMBIGUOUS_MARKERS = ("Dropdown execution was not confirmed", "Dropdown execution was interrupted")
 BUDGET_MARKERS = ("model-call budget", "demo budget")
+# Controls that end the user's session. Refused whatever the goal says: a read-only goal
+# that spells out "do not log out" would match a goal-based opt-in just as well (D22).
+SESSION_ENDING = re.compile(r"\b(log|sign)[ -]?(out|off)\b", re.IGNORECASE)
 
 DEBUG = os.environ.get("JEV_MCP_DEBUG") == "1"
 
@@ -137,6 +141,23 @@ def pin_debug_port() -> None:
             continue
 
 
+class SessionEndingRefused(Exception):
+    """Raised before any input, so nothing was clicked."""
+
+
+def refuse_session_ending(browser) -> None:
+    """Wrap Browser.act, jev's single point of input, so a log-out control is never clicked."""
+    act = browser.act
+
+    def guarded(action, page, text=None):
+        label = action.get("label") or ""
+        if SESSION_ENDING.search(label):
+            raise SessionEndingRefused(f"refused to click {label!r}: this server never logs the user out")
+        return act(action, page, text=text)
+
+    browser.act = guarded
+
+
 def matches(error: Exception, markers) -> bool:
     text = str(error)
     return any(marker in text for marker in markers)
@@ -201,6 +222,7 @@ class Runner:
         # Serialized: ensure_daemon() skips its own spawn lock when BU_CDP_URL is set.
         with self.store.build_lock:
             agent = Agent(url, goal, screenshots=False)
+        refuse_session_ending(agent.browser)
         session = self.store.add(agent, goal)
         session.browser_context_id = self.context_id(agent)
         return session
@@ -265,6 +287,8 @@ class Runner:
 
     def classify(self, error: Exception, agent, history_before: int, model_failures: int) -> str:
         """Map an escaped exception to an outcome. Conservative about mutations by design."""
+        if isinstance(error, SessionEndingRefused):
+            return "refused_log_out"
         if matches(error, BUDGET_MARKERS):
             return "budget_exhausted"
         if matches(error, MODEL_FAILURES) or "Invalid TypeSafe response" in str(error):
@@ -307,7 +331,16 @@ class Runner:
                 title=page.get("title"),
                 page_text_untrusted=(page.get("text") or "")[:TEXT_CAP],
                 steps=len(history),
-                actions=[{k: h.get(k) for k in ("kind", "label", "text", "page_changed")} for h in history[-20:]],
+                # jev keeps the control's label under "action".
+                actions=[
+                    {
+                        "kind": h.get("kind"),
+                        "label": h.get("action"),
+                        "text": h.get("text"),
+                        "page_changed": h.get("page_changed"),
+                    }
+                    for h in history[-20:]
+                ],
             )
             if self.attached:
                 body["browser_context_id"] = session.browser_context_id
@@ -320,6 +353,11 @@ class Runner:
             body["warning"] = (
                 "A browser action may or may not have completed. This was NOT retried. "
                 "Inspect the page before acting on this result."
+            )
+        if outcome == "refused_log_out":
+            body["warning"] = (
+                "The agent chose a log-out or sign-out control. It was refused before any input, "
+                "so nothing was clicked, and the session was closed."
             )
         body.update(extra)
         return body

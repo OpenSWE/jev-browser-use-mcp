@@ -116,6 +116,7 @@ allowed so local dev servers work.
 | `deadline_exceeded` | yes | Resume with `session_id` alone — progress is kept. |
 | `budget_exhausted` | no | Hit jev's 60-action cap. |
 | `ambiguous_mutation` | no | **An action may or may not have landed.** Inspect before retrying anything. |
+| `refused_log_out` | no | The agent chose a log-out or sign-out control. Nothing was clicked. Start over with a different approach. |
 | `session_expired` | no | Tab or browser is gone. Start fresh with a `url`. |
 | `setup_failed` | no | Read `error` — it is usually an instruction you must act on. |
 
