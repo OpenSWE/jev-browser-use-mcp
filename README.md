@@ -1,6 +1,6 @@
 # jev-browser-use-mcp
 
-**A stdio MCP server that gives any coding agent [Jev Ultrafast](https://github.com/browser-use/jev-ultrafast)'s browser agent.**
+**An MCP server (stdio, or HTTP on loopback) that gives any coding agent [Jev Ultrafast](https://github.com/browser-use/jev-ultrafast)'s browser agent.**
 
 *An unaffiliated third-party wrapper. Not a browser-use project — it depends on
 their package, and they neither publish nor endorse it.*
@@ -88,6 +88,41 @@ A Chrome already serving CDP on `127.0.0.1:9222`/`9223` (launched with
 `--remote-debugging-port` and its own `--user-data-dir`) is used first and raises no
 sheet; set `BU_CDP_URL` to point anywhere else.
 
+### Shared over HTTP
+
+By default each client spawns its own server over stdio. To run one server that many
+clients share, set `JEV_MCP_HTTP_PORT` and start it yourself (a LaunchAgent, a systemd
+user unit):
+
+```bash
+JEV_MCP_HTTP_PORT=8765 JEV_MCP_MAX_SESSIONS=6 TYPESAFE_API_KEY=… … jev-browser-use-mcp
+```
+
+Then register it by URL instead of a command:
+
+```json
+{ "mcpServers": { "jev": { "type": "http", "url": "http://127.0.0.1:8765/mcp" } } }
+```
+
+- It binds `127.0.0.1` only, with no option to widen. A request whose `Host` is not
+  `127.0.0.1:<port>` or `localhost:<port>` gets 421, and any request with an `Origin` gets
+  403, so a web page cannot reach it through your browser. There is **no token**: any
+  process running as your user can call it. That process could already drive your
+  browser directly.
+- Each browser session belongs to the MCP client that started it. Another client
+  continuing it gets `session_expired`, and closing it gets `closed: false`, exactly as
+  for an id that never existed.
+- It speaks the initialize handshake (protocol 2025-11-25 and older) only. The
+  sessionless 2026-07-28 wire has no client identity to own a session, so it gets 400,
+  and current clients fall back to the handshake by themselves.
+- A client that disconnects cleanly stops its task at the next tick. A client that is
+  killed does not: its task runs on to its `timeout_s`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `JEV_MCP_HTTP_PORT` | unset (stdio) | Serve streamable HTTP at `http://127.0.0.1:<port>/mcp`. |
+| `JEV_MCP_MAX_SESSIONS` | `3` | Browser sessions (tabs) alive at once, across all clients. |
+
 Mode is fixed per process, not per call — `browser_harness.helpers` binds its
 daemon identity at import, so one process cannot serve both.
 
@@ -117,7 +152,8 @@ allowed so local dev servers work.
 | `budget_exhausted` | no | Hit jev's 60-action cap. |
 | `ambiguous_mutation` | no | **An action may or may not have landed.** Inspect before retrying anything. |
 | `refused_log_out` | no | The agent chose a log-out or sign-out control. Nothing was clicked. Start over with a different approach. |
-| `session_expired` | no | Tab or browser is gone. Start fresh with a `url`. |
+| `session_expired` | no | Tab or browser is gone, or another client owns it. Start fresh with a `url`. |
+| `busy` | no | Every session slot holds a running task. Nothing was opened; retry later. |
 | `setup_failed` | no | Read `error` — it is usually an instruction you must act on. |
 
 Nothing is ever retried except model-layer failures, which are provably
@@ -128,7 +164,9 @@ mutation-free. A browser mutation is **never** retried.
 - **Cold start can reach ~80s** (30s setup + 50s task). That exceeds the hard
   60s tool-call cap in Claude Desktop, Cursor and Windsurf. Warm calls are
   7–15s. Claude Code's default is far higher.
-- **3 sessions, 3 tasks in parallel**, 5-minute idle TTL.
+- **3 sessions, 3 tasks in parallel** (`JEV_MCP_MAX_SESSIONS`), 5-minute idle TTL. A
+  new session evicts the most idle one, never a running one; when all are running it
+  gets `busy`.
 - **Attached mode runs in Chrome's last-used profile.** CDP exposes only an
   opaque browser-context id, which cannot be mapped to a profile name or
   account. If the account matters, verify it from the page.
