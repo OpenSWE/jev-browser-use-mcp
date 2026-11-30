@@ -17,6 +17,7 @@ import httpx2
 import pytest
 import uvicorn
 from mcp import Client
+from mcp.shared.exceptions import MCPError
 from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS
 
 from jev_browser_use_mcp import server, sessions
@@ -164,9 +165,13 @@ def test_busy_when_every_session_is_running_and_none_is_evicted(monkeypatch):
     assert Agent.built == built, "busy must be decided before a tab is opened"
     assert all(runner.store._sessions.get(s.id) is s for s in running)
 
-    # A start that lost the race for the last idle slot reaches add() itself: still no eviction.
-    with pytest.raises(sessions.StoreFull):
-        runner.store.add(Agent("https://e.test", "d"), "d")
+    # A start that lost the race for the last idle slot gets past the check and reaches add():
+    # still busy, still no eviction, and the Agent it built is closed, not leaked as a stray tab.
+    built_agents = []
+    monkeypatch.setattr(Agent, "close", lambda self: built_agents.append(self))
+    monkeypatch.setattr(runner.store, "has_room", lambda: True)
+    assert runner.run_task("https://e.test", "d", None, 50)["outcome"] == "busy"
+    assert Agent.built == built + 1 and len(built_agents) == 1
     assert all(runner.store._sessions.get(s.id) is s for s in running)
 
     # Once one finishes, it is the one evicted.
@@ -181,7 +186,6 @@ def test_busy_when_every_session_is_running_and_none_is_evicted(monkeypatch):
         ({"host": "evil.example"}, 421),  # A page that DNS-rebinds its own name to 127.0.0.1.
         ({"host": "127.0.0.1:1"}, 421),  # Right address, another port.
         ({"origin": "http://evil.example"}, 403),  # A browser page posting cross-origin.
-        ({"mcp-protocol-version": "2026-07-28"}, 400),  # Sessionless wire: no client to own a session.
         ({"host": "localhost:{port}"}, 200),
     ],
 )
@@ -202,3 +206,23 @@ def test_only_a_loopback_host_on_this_port_is_served(http, headers, status):
         },
     )
     assert response.status_code == status
+
+
+def test_the_sessionless_wire_is_refused(http):
+    """2026-07-28 has no Mcp-Session-Id, so every caller would share one owner."""
+
+    async def scenario():
+        async with Client(http, mode="2026-07-28") as client:
+            await client.list_tools()
+
+    with pytest.raises(ExceptionGroup) as caught:
+        asyncio.run(scenario())
+    assert caught.group_contains(MCPError)
+
+
+def test_an_http_call_without_a_session_is_refused():
+    """The fail-closed check behind that guard: over HTTP, no session id is never "the same owner"."""
+    assert server.client_id(types.SimpleNamespace(headers=None)) is None  # stdio: one client
+    assert server.client_id(types.SimpleNamespace(headers={"mcp-session-id": "abc"})) == "abc"
+    with pytest.raises(ValueError, match="needs an MCP session"):
+        server.client_id(types.SimpleNamespace(headers={}))
