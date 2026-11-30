@@ -18,7 +18,7 @@ from pathlib import Path
 
 from .chrome import CACHE, pid_alive
 
-MAX_SESSIONS = 3
+MAX_SESSIONS = 3  # main() sets it from JEV_MCP_MAX_SESSIONS; read at call time, never cached.
 IDLE_TTL_S = 300.0
 
 # Every key of Agent.state as built at jev_ultrafast/agent.py:27-41, pinned to
@@ -43,6 +43,10 @@ STATE_KEYS = frozenset(
         "record",
     }
 )
+
+
+class StoreFull(RuntimeError):
+    """Every slot holds a running session. Evicting one would close a tab mid-task."""
 
 
 class ContractDrift(RuntimeError):
@@ -94,6 +98,8 @@ class Session:
     last_used: float = field(default_factory=time.monotonic)
     lock: threading.Lock = field(default_factory=threading.Lock)
     browser_context_id: str | None = None
+    # The MCP client that created it: the HTTP Mcp-Session-Id, None on stdio (one client).
+    owner: str | None = None
 
     def touch(self) -> None:
         self.last_used = time.monotonic()
@@ -211,21 +217,35 @@ class SessionStore:
         self.build_lock = threading.Lock()
         self.tabs = tabs or TabRegistry()
 
-    def get(self, session_id: str) -> Session | None:
+    def get(self, session_id: str, owner: str | None = None) -> Session | None:
+        """None for an unknown id and for another client's id alike. Only the owner's call touches."""
         with self._guard:
             session = self._sessions.get(session_id)
-            if session:
-                session.touch()
+            if session is None or session.owner != owner:
+                return None
+            session.touch()
             return session
 
+    def has_room(self) -> bool:
+        """A new session would fit, or would evict only an idle one."""
+        with self._guard:
+            return len(self._sessions) < MAX_SESSIONS or any(not s.lock.locked() for s in self._sessions.values())
+
     def add(self, agent, goal: str) -> Session:
+        """Evicts the most idle session that is not running. Raises StoreFull if all are running.
+
+        A running task keeps its old last_used, so without the lock check the longest task
+        was the first to be evicted, mid-run.
+        """
         session = Session(id=uuid.uuid4().hex[:12], agent=agent, goal=goal)
-        self.tabs.add(getattr(getattr(agent, "browser", None), "target", None))
         with self._guard:
             while len(self._sessions) >= MAX_SESSIONS:
-                oldest = max(self._sessions.values(), key=lambda s: s.idle_s)
-                self._evict(oldest.id)
+                idle = [s for s in self._sessions.values() if not s.lock.locked()]
+                if not idle:
+                    raise StoreFull(f"all {len(self._sessions)} sessions are running")
+                self._evict(max(idle, key=lambda s: s.idle_s).id)
             self._sessions[session.id] = session
+        self.tabs.add(getattr(getattr(agent, "browser", None), "target", None))
         return session
 
     def _evict(self, session_id: str) -> None:

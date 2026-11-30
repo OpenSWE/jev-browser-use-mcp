@@ -1,7 +1,7 @@
 [project]
 name = "jev-browser-use-mcp"
-version = "0.1.0"
-description = "A stdio MCP server that gives any coding agent Jev Ultrafast's browser agent."
+version = "0.2.0"
+description = "An MCP server (stdio or loopback HTTP) that gives any coding agent Jev Ultrafast's browser agent."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12"
@@ -12,7 +12,8 @@ dependencies = [
     # OpenSWE fork = upstream 1231850 + browser-use/jev-ultrafast#10 (shadow DOM). Back to
     # upstream once #10 merges; see DECISIONS.md D20.
     "jev-ultrafast @ git+https://github.com/OpenSWE/jev-ultrafast@5f504932d37faed552653952ed6be7889ea2a317",
-    "mcp>=2.1,<3",
+    # 2.3: the streamable-HTTP app and transport_security this server relies on (D27).
+    "mcp>=2.3,<3",
 ]
 
 [project.scripts]
