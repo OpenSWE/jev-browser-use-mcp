@@ -22,9 +22,13 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from mcp.server import MCPServer
+from mcp.server.mcpserver import Context
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.shared.inbound import MCP_PROTOCOL_VERSION_HEADER
+from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS
 
 from . import chrome, sessions
-from .sessions import Session, SessionStore, TabRegistry, retask
+from .sessions import Session, SessionStore, StoreFull, TabRegistry, close_quietly, retask
 
 SETUP_TIMEOUT_S = 30.0
 DEFAULT_TASK_TIMEOUT_S = 50
@@ -94,6 +98,10 @@ def check_env() -> None:
     mode = os.environ.get("JEV_MCP_BROWSER", "headless").lower()
     if mode not in {"headless", "attached"}:
         raise SystemExit(f"jev-browser-use-mcp: JEV_MCP_BROWSER={mode!r} is not a mode; use 'headless' or 'attached'.")
+    for name, low, high in (("JEV_MCP_HTTP_PORT", 1, 65535), ("JEV_MCP_MAX_SESSIONS", 1, 1000)):
+        value = os.environ.get(name)
+        if value is not None and not (value.isdigit() and low <= int(value) <= high):
+            raise SystemExit(f"jev-browser-use-mcp: {name}={value!r} is not a whole number from {low} to {high}.")
     missing = [name for name in REQUIRED_ENV if not os.environ.get(name)]
     if missing:
         raise SystemExit(
@@ -223,7 +231,11 @@ class Runner:
         with self.store.build_lock:
             agent = Agent(url, goal, screenshots=False)
         refuse_session_ending(agent.browser)
-        session = self.store.add(agent, goal)
+        try:
+            session = self.store.add(agent, goal)
+        except StoreFull:
+            close_quietly(agent)  # Lost a race for the last idle slot; the tab must not outlive the refusal.
+            raise
         session.browser_context_id = self.context_id(agent)
         return session
 
@@ -364,7 +376,9 @@ class Runner:
 
     # ---- entry points --------------------------------------------------
 
-    def run_task(self, url, goal, session_id, timeout_s, stop: threading.Event | None = None) -> dict:
+    def run_task(
+        self, url, goal, session_id, timeout_s, stop: threading.Event | None = None, owner: str | None = None
+    ) -> dict:
         started = time.monotonic()
         if (url is None) == (session_id is None):
             raise ValueError("pass exactly one of `url` (start) or `session_id` (continue)")
@@ -374,7 +388,8 @@ class Runner:
 
         session = None
         if session_id is not None:
-            session = self.store.get(session_id)
+            # Owner checked before the lock: "already running" would confirm another client's id.
+            session = self.store.get(session_id, owner)
             if session is None:
                 return self.envelope(None, "session_expired", 0, 0)
             if not session.lock.acquire(blocking=False):
@@ -382,9 +397,21 @@ class Runner:
         try:
             if session is None:
                 check_url(url)
+                busy = self.envelope(
+                    None,
+                    "busy",
+                    int((time.monotonic() - started) * 1000),
+                    0,
+                    error=f"all {sessions.MAX_SESSIONS} browser sessions are running; retry when one finishes",
+                )
+                if not self.store.has_room():
+                    return busy  # Before ensure_browser: nothing is built, no tab is opened.
                 try:
                     self.ensure_browser()
                     session = self.build_session(url, goal)
+                    session.owner = owner
+                except StoreFull:
+                    return busy
                 except Exception as error:
                     # permission-blocked:/chrome-not-running: are user instructions, not noise.
                     return self.envelope(
@@ -407,9 +434,11 @@ class Runner:
             if session is not None and session.lock.locked():
                 session.lock.release()
 
-    def close_session(self, session_id: str) -> dict:
-        existed = self.store.get(session_id) is not None
-        self.store.drop(session_id)
+    def close_session(self, session_id: str, owner: str | None = None) -> dict:
+        # Another client's id answers exactly like an unknown one.
+        existed = self.store.get(session_id, owner) is not None
+        if existed:
+            self.store.drop(session_id)
         return {"closed": existed, "session_id": session_id}
 
     def shutdown(self) -> None:
@@ -460,6 +489,22 @@ def package_version() -> str:
         return "0+unknown"  # Running from a source tree that was never installed.
 
 
+def client_id(ctx: Context) -> str | None:
+    """The calling MCP client: None on stdio (one client), its Mcp-Session-Id over HTTP.
+
+    The header is a validated identity, not a claim: the session manager and the transport
+    both answer 404 before any tool runs unless it names this very connection.
+    """
+    headers = ctx.headers
+    if headers is None:
+        return None  # stdio
+    owner = headers.get("mcp-session-id")
+    if not owner:
+        # Fail closed: a sessionless call (2026-07-28, stateless) would share one owner, None, with every other.
+        raise ValueError("this server needs an MCP session; connect with the initialize handshake")
+    return owner
+
+
 def build_server() -> MCPServer:
     attached = attached_mode()
     suffix = "_as_me" if attached else ""
@@ -478,13 +523,17 @@ def build_server() -> MCPServer:
         goal: str | None = None,
         session_id: str | None = None,
         timeout_s: int = DEFAULT_TASK_TIMEOUT_S,
+        ctx: Context = None,
     ) -> dict:
         # to_thread cannot kill the worker, and a tick must never be cut mid-mutation.
         # Cancellation therefore uses the same flag as the deadline: stop at the next
         # tick boundary, which is the only safe place to stop.
+        # shortcut: over HTTP a client killed without a DELETE cancels nothing, so its run holds a slot
+        # until its own deadline (D25); watch the request for a disconnect if that ever starves the cap.
         stop = threading.Event()
+        owner = client_id(ctx)
         try:
-            return await asyncio.to_thread(RUNNER.run_task, url, goal, session_id, timeout_s, stop)
+            return await asyncio.to_thread(RUNNER.run_task, url, goal, session_id, timeout_s, stop, owner)
         except asyncio.CancelledError:
             stop.set()
             raise
@@ -493,10 +542,46 @@ def build_server() -> MCPServer:
         name=f"close_browser_session{suffix}",
         description="Close a browser session and its tab. Sessions also expire after 5 minutes idle.",
     )
-    async def close_browser_session(session_id: str) -> dict:
-        return await asyncio.to_thread(RUNNER.close_session, session_id)
+    async def close_browser_session(session_id: str, ctx: Context = None) -> dict:
+        return await asyncio.to_thread(RUNNER.close_session, session_id, client_id(ctx))
 
     return server
+
+
+def http_app(server: MCPServer, port: int):
+    """The ASGI app for JEV_MCP_HTTP_PORT. main() and the tests both serve this one.
+
+    Host must name this loopback port, so a page that DNS-rebinds a name to 127.0.0.1 is
+    refused (421); no Origin is allowed, so a browser page is refused too (403).
+    """
+    app = server.streamable_http_app(
+        host="127.0.0.1",
+        transport_security=TransportSecuritySettings(allowed_hosts=[f"127.0.0.1:{port}", f"localhost:{port}"]),
+    )
+
+    async def handshake_only(scope, receive, send):
+        # The 2026-07-28 wire has no session, so no client identity to own a browser session.
+        # Answer as a pre-2026 server does; a client's server/discover probe then falls back to
+        # the initialize handshake, which carries Mcp-Session-Id.
+        if scope["type"] == "http":
+            from starlette.datastructures import Headers
+            from starlette.responses import PlainTextResponse
+
+            version = Headers(scope=scope).get(MCP_PROTOCOL_VERSION_HEADER)
+            if version is not None and version not in HANDSHAKE_PROTOCOL_VERSIONS:
+                response = PlainTextResponse(f"Bad Request: Unsupported protocol version: {version}", 400)
+                return await response(scope, receive, send)
+        await app(scope, receive, send)
+
+    return handshake_only
+
+
+def serve_http(server: MCPServer, port: int) -> None:
+    import uvicorn
+
+    # Loopback only, never configurable: there is no auth, and the attached browser acts as the user.
+    # A graceful-shutdown cap, because an in-flight task can hold its request open for minutes.
+    uvicorn.run(http_app(server, port), host="127.0.0.1", port=port, log_level="warning", timeout_graceful_shutdown=5)
 
 
 def sweep_attached_tabs() -> int:
@@ -541,7 +626,12 @@ def main() -> None:
             signal.signal(getattr(signal, sig), lambda *_: (RUNNER.shutdown(), os._exit(0)))
         except (ValueError, AttributeError, OSError):
             pass
-    build_server().run(transport="stdio")
+    sessions.MAX_SESSIONS = int(os.environ.get("JEV_MCP_MAX_SESSIONS", sessions.MAX_SESSIONS))
+    port = os.environ.get("JEV_MCP_HTTP_PORT")
+    if port:
+        serve_http(build_server(), int(port))
+    else:
+        build_server().run(transport="stdio")
 
 
 if __name__ == "__main__":

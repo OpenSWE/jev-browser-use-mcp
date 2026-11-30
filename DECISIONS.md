@@ -267,3 +267,70 @@ out. Nobody has needed a browser agent to log out, so there is no opt-in. The gu
 label only; jev's actions carry no `href`, so a link to `/logout` with an unrelated label (for
 example an icon named "Account") still passes. A URL check after the fact would come too late
 on a site with no confirmation step.
+
+## D23 — One shared server over loopback HTTP, with no token
+
+Each stdio client starts its own server process of about 73 MB, idle or not. With many
+agent sessions on one machine that adds up to gigabytes, so `JEV_MCP_HTTP_PORT` lets one
+long-running server serve them all over streamable HTTP. Stdio stays the default.
+
+The bind address is `127.0.0.1` and cannot be changed. DNS-rebinding protection is on with
+`allowed_hosts` pinned to `127.0.0.1:<port>` and `localhost:<port>`, not the SDK's
+`127.0.0.1:*` default: a page that rebinds its name to loopback is refused (421). No
+`Origin` is allowed (403), since no legitimate caller is a browser page.
+
+No bearer token, by the owner's call. Any process running as the user could call the
+server, but that process can already drive the attached Chrome on its CDP port, so a token
+would add little. The SDK's `MCPServer.run(transport="streamable-http")` is not used:
+`http_app()` wraps the same `streamable_http_app()` with the D24 guard, and `serve_http()`
+gives uvicorn a 5s graceful-shutdown cap, so an in-flight task cannot hold up a SIGTERM.
+
+## D24 — A browser session belongs to the MCP session that made it
+
+Shared by many clients, a `session_id` must not be usable by a client that did not create
+it. The owner is the `Mcp-Session-Id` header, read through the tool's `Context.headers`.
+It is a validated identity, not a claim: in mcp 2.3.0 both the session manager and the
+transport answer 404 unless it names an open session, and they route by it. On stdio
+`Context.headers` is `None` and the owner is `None`, so stdio behaves as before.
+
+A foreign id is refused before the lock attempt and before `touch()`: "already running"
+would confirm it exists, and a foreign probe would keep it alive. A foreign
+`close_browser_session` returns `closed: false`, byte-identical to an unknown id. It has
+no `outcome` field to say `session_expired` in, and adding one only there would itself
+tell the two cases apart.
+
+The 2026-07-28 protocol has no session at all, and mcp 2.3.0's own `Client` defaults to
+it. Every sessionless caller would share the owner `None`. So `http_app()` answers any
+non-handshake `MCP-Protocol-Version` with 400, as a pre-2026 server does, and the client's
+`server/discover` probe falls back to the handshake (`mcp/client/_probe.py`). The guard is
+not the invariant: the SDK calls its header routing temporary, so the tool itself refuses
+an HTTP call that carries no session id.
+
+## D25 — A killed HTTP client does not stop its run
+
+Checked against a never-ending fake run over real HTTP. An explicit cancel and a client
+that exits (it sends `DELETE`) both set the stop flag, and the run ends as `cancelled`
+within a tick. A client killed with SIGKILL sends neither, and the SDK does not cancel the
+handler when the response stream drops, so the run continues to its own deadline
+(`timeout_s`, at most 600s) and holds a session slot meanwhile.
+
+Not fixed: the cost is bounded by the deadline, and a fix would race the SSE response for
+the ASGI `receive` channel. Watch the request for a disconnect if this ever starves the cap.
+
+## D26 — Never evict a running session; a full store answers `busy`
+
+`SessionStore.add` evicted the most idle session, and a running task keeps the
+`last_used` of its start, so the longest task was the first evicted, mid-run. A latent bug
+on stdio, and likely once many clients share the cap. Eviction now skips locked sessions.
+When every slot is running, `run_task` answers `busy` before `ensure_browser()`, so no tab
+is opened. Two starts can race for the last idle slot, so `add()` itself raises
+`StoreFull` rather than overflow the cap, and the loser's freshly built Agent is closed.
+
+`MAX_SESSIONS` comes from `JEV_MCP_MAX_SESSIONS` (default 3). A shared server needs more,
+since the cap is per process. `check_env()` rejects a non-numeric value, as D16 does.
+
+## D27 — mcp floor raised to 2.3
+
+`uvx --from git+…` resolves dependencies fresh and ignores `uv.lock`, so clients were
+already running mcp 2.3.0 while the lock and the tests said 2.2.0. The lock now pins 2.3.0
+and `pyproject.toml` requires `>=2.3`, the version the D24 facts were read from.
